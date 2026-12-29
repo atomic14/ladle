@@ -93,12 +93,15 @@ private struct DeviceRow: View {
 
 struct NoBoard: View {
     @EnvironmentObject var e: Engine
+    let install: () -> Void
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: "cable.connector").font(.system(size: 40, weight: .light)).foregroundStyle(Theme.muted).padding(.bottom, 8)
             Text(e.problem == nil ? e.status : "Can’t use the board yet").font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.text)
-            Text(e.problem ?? "It needs ESP-SDR or ESPsoup firmware 0.7.1. If Chrome is using the board, disconnect it there first.")
+            Text(e.problem ?? "It needs the Ladle, ESPsoup or ESP-SDR firmware. If Chrome is using the board, disconnect it there first.")
                 .font(.system(size: 14)).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
-        }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.color(0)).accessibilityElement(children: .combine).accessibilityIdentifier("noBoard")
+                .accessibilityIdentifier("noBoard")
+            Button("Install firmware…", action: install).padding(.top, 8).accessibilityIdentifier("installFirmware")
+        }.padding(40).frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.color(0))
     }
 }

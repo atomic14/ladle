@@ -5,6 +5,8 @@ import SwiftUI
 struct ChannelsView: View {
     @EnvironmentObject var e: Engine
     @EnvironmentObject var nets: Networks
+    /// The board that decodes packets.
+    let decoder: Engine
     @AppStorage("hideIdentities") private var hidden = true
     private var note: String {
         if let p = nets.problem { return p }
@@ -24,10 +26,11 @@ struct ChannelsView: View {
             BandPanel(low: true, nets: nets, hidden: hidden)
             Rectangle().fill(Theme.line).frame(height: 1)
             BandPanel(low: false, nets: nets, hidden: hidden)
+            TrafficStrip(e: decoder, hidden: hidden)
         }
         .background(Theme.color(0))
         .onChange(of: hidden) { if !hidden { nets.askForNames() } }
-        .accessibilityIdentifier("channels")
+        .accessibilityElement(children: .contain).accessibilityIdentifier("channels")
     }
 }
 

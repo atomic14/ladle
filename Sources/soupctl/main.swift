@@ -2,6 +2,16 @@ import Foundation
 import SoupKit
 // Checks every mode against a real board. usage: soupctl [seconds per test]
 setvbuf(stdout, nil, _IONBF, 0)
+let words = Array(CommandLine.arguments.dropFirst())
+if words.first == "flash" {   // soupctl flash <build folder | latest> [port]
+    guard words.count >= 2, let path = words.count > 2 ? words[2] : SerialPort.boards().first else { print("usage: soupctl flash <build folder | latest> [port]"); exit(1) }
+    do {
+        let f = words[1] == "latest" ? try await Firmware.latest() : try await Firmware(folder: URL(filePath: words[1])), port = try SerialPort(path: path), t0 = Date(); var last = -1
+        print("Installing \(f.version) on \(path)")
+        try Flasher(link: port).install(f) { let c = Int($0 * 10); if c != last { last = c; print("\(c * 10)%", terminator: " ") } }
+        port.close(); print(String(format: "\nDone and checked in %.1f s", Date().timeIntervalSince(t0))); exit(0)
+    } catch { print("\nFAILED:", error.localizedDescription); exit(1) }
+}
 let secs = CommandLine.arguments.dropFirst().first.flatMap(Double.init) ?? 5
 func t() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 func pad(_ s: String) -> String { s.padding(toLength: 30, withPad: " ", startingAt: 0) }

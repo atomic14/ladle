@@ -25,7 +25,7 @@ public protocol Link: AnyObject {
 
 /// A serial port in plain raw mode.
 /// PARMRK must stay off: macOS loses data containing 0xFF when it is on, which is what breaks this board in Chrome.
-public final class SerialPort: Link {
+public final class SerialPort: BoardLink {
     private var fd: Int32
     private var chunk = [UInt8](repeating: 0, count: 1 << 16)
 
@@ -43,6 +43,10 @@ public final class SerialPort: Link {
     deinit { close() }
     public func close() { if fd >= 0 { _ = ioctl(fd, TIOCNXCL); Darwin.close(fd); fd = -1 } }
 
+    public func lines(dtr: Bool, rts: Bool) throws {
+        var on = Int32((dtr ? TIOCM_DTR : 0) | (rts ? TIOCM_RTS : 0))
+        guard fd >= 0, ioctl(fd, 0x8004_746D, &on) == 0 else { throw SoupError.disconnected }   // TIOCMSET
+    }
     public func receive(timeout: Double) throws -> [UInt8] {
         guard fd >= 0 else { throw SoupError.disconnected }
         var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)

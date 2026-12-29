@@ -6,6 +6,8 @@ import SwiftUI
 struct Tuner: View {
     @EnvironmentObject var e: Engine
     @Binding var typing: Bool
+    /// The other board, when both are showing.
+    var other: Engine?
     private var tunable: Bool { [.spectrum, .tv].contains(e.settings.mode) }
     private var title: String {
         switch e.settings.mode {
@@ -30,7 +32,7 @@ struct Tuner: View {
                     Text(subtitle).font(.system(size: 13)).foregroundStyle(Theme.muted)
                 }.frame(width: 226, alignment: .leading)
             }
-            Dial()
+            Dial(other: other)
         }
         .padding(.horizontal, 20).padding(.top, 6).padding(.bottom, 14).frame(height: 104).background(Theme.base)
     }
@@ -126,6 +128,7 @@ private struct DigitPad: NSViewRepresentable {
 /// Everything the board can receive, coloured by what has been heard there. Drag to tune.
 struct Dial: View {
     @EnvironmentObject var e: Engine
+    var other: Engine?
     private static let gap: CGFloat = 14, strip: CGFloat = 34
     private func x(_ mhz: Double, _ w: CGFloat) -> CGFloat {
         let scale: CGFloat = (w - Self.gap) / CGFloat(Band.total)
@@ -159,7 +162,7 @@ struct Dial: View {
         .accessibilityElement().accessibilityLabel("Tuning dial").accessibilityIdentifier("dial")
     }
     private func draw(_ c: inout GraphicsContext, _ s: CGSize) {
-        let y: CGFloat = 16, h = Self.strip, map = e.scope.map
+        let y: CGFloat = 16, h = Self.strip, map = other.map { o in zip(e.scope.map, o.scope.map).map { max($0, $1) } } ?? e.scope.map
         for (r, name) in zip(Band.ranges, ["2.4 GHz", "5 GHz"]) {
             let a = x(r.lo, s.width), b = x(r.hi, s.width), rect = CGRect(x: a, y: y, width: b - a, height: h)
             var k = c; k.clip(to: Path(roundedRect: rect, cornerRadius: 5))
@@ -171,6 +174,10 @@ struct Dial: View {
                 c.fill(Path(CGRect(x: p, y: y + h + 2, width: 1, height: 4)), with: .color(Theme.muted))
                 c.draw(Text(String(format: "%.0f", f)).font(.system(size: 11).monospacedDigit()).foregroundColor(Theme.muted), at: CGPoint(x: p, y: y + h + 13))
             }
+        }
+        if let o = other {
+            let half = Double(o.settings.rate) / 2e6, a = x(Double(o.settings.mhz) - half, s.width), b = x(Double(o.settings.mhz) + half, s.width)
+            c.stroke(Path(roundedRect: CGRect(x: a, y: y - 2, width: b - a, height: h + 4), cornerRadius: 4), with: .color(Theme.muted), lineWidth: 1)
         }
         for w in windows {
             let a = x(w.0, s.width), b = max(x(w.1, s.width), a + 3), r = CGRect(x: a, y: y - 2, width: b - a, height: h + 4)

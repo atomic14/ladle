@@ -1,3 +1,4 @@
+import CryptoKit
 import Testing
 import Foundation
 @testable import SoupKit
@@ -158,4 +159,89 @@ private func labels(centre: Double, rate: Double = 80, looks: Int = 200, steady:
     t.add([], mhz: 2437, time: 12); #expect(t.summary?.packets == 3)
     t.add([], mhz: 2462, time: 12); #expect(t.summary == nil)
     #expect(WiFiPacket.parse([30, 0, 0][...], count: 1) == nil)
+}
+
+// MARK: traffic
+@Test func sharesTrafficBetweenNetworks() {
+    func mac(_ n: UInt8) -> [UInt8] { [0, 0, 0, 0, 0, n] }
+    let all: [UInt8] = [255, 255, 255, 255, 255, 255]
+    func beacon(_ router: UInt8, _ name: String, _ rssi: Int) -> WiFiPacket {
+        .init(kind: .management, rssi: rssi, intact: true, header: [0x80, 0, 0, 0] + all + mac(router) + mac(router) + [UInt8](repeating: 0, count: 14) + [0, UInt8(name.utf8.count)] + Array(name.utf8))
+    }
+    func control(_ first: UInt8, _ to: [UInt8], _ from: [UInt8] = []) -> WiFiPacket { .init(kind: .control, rssi: -50, intact: true, header: [first, 0, 0, 0] + to + from) }
+    var t = Traffic()
+    t.add([beacon(1, "Mine", -40), beacon(2, "Theirs", -70)], channel: 6, time: 0)
+    t.add([beacon(1, "Mine", -55)], channel: 7, time: 0)   // heard next door, but quieter
+    #expect(t.networks == [.init(name: "Mine", channel: 6, rssi: -40), .init(name: "Theirs", channel: 6, rssi: -70)])
+    // My laptop asks to send, with the width bit set in its address. After that, an acknowledgement to it is mine too.
+    t.add([control(0xD4, mac(9)), control(0xB4, mac(1), [1, 0, 0, 0, 0, 9]), control(0xD4, mac(8))], channel: 6, time: 1)
+    #expect(t.share(name: "Mine", channel: 6) == .init(mine: 3, others: 1, unknown: 1))
+    var broken = beacon(3, "Broken", -20); broken.intact = false; t.add([broken, beacon(4, "", -30)], channel: 6, time: 2)
+    #expect(t.networks.count == 2); #expect(t.share(name: "Mine", channel: 6).others == 2)   // no name to list, still counted
+    t.add([], channel: 6, time: 30); #expect(t.share(name: "Mine", channel: 6).total == 0); #expect(t.networks.count == 2)
+    t.add([], channel: 6, time: 200); #expect(t.networks.isEmpty)
+}
+
+// MARK: installing firmware
+/// Behaves like the loader in the ROM: framed commands, a flash that must be erased first, checksums.
+final class FakeLoader: BoardLink {
+    var chip: UInt32 = 23, flags: UInt32 = 0, corrupt = false, flash = [UInt8](repeating: 0, count: 1 << 20), wrote = false, resets = 0
+    private var out: [UInt8] = [], packet: [UInt8]?, inLoader = false, at = 0, dtr = false, rts = false
+    func close() {}
+    func receive(timeout: Double) throws -> [UInt8] { let n = min(out.count, 50); defer { out.removeFirst(n) }; return Array(out[0..<n]) }
+    func lines(dtr d: Bool, rts r: Bool) throws { if rts && !r { inLoader = armed; resets += 1 }; if d && !r { armed = true } else if !d && !r { armed = false }; dtr = d; rts = r }
+    private var armed = false
+    func send(_ b: [UInt8]) throws {
+        var esc = false
+        for c in b {
+            if c == 0xC0 { if let p = packet, !p.isEmpty { handle(p); packet = nil } else { packet = [] } }
+            else if esc { packet?.append(c == 0xDC ? 0xC0 : 0xDB); esc = false } else if c == 0xDB { esc = true } else { packet?.append(c) }
+        }
+    }
+    private func handle(_ p: [UInt8]) {
+        guard inLoader else { return }
+        func w(_ o: Int) -> Int { (0..<4).reduce(0) { $0 | Int(p[8 + o + $1]) << (8 * $1) } }
+        func le(_ v: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }
+        var data: [UInt8] = [], bad: UInt8 = 0
+        switch p[1] {
+        case 0x14: data = le(flags) + [UInt8](repeating: 0, count: 8) + le(chip) + le(0)
+        case 0x02: at = w(12); wrote = true; for k in at..<at + (w(0) + 4095) / 4096 * 4096 { flash[k] = 0xFF }
+        case 0x03:
+            let d = p[24...]; bad = d.count == w(0) && d.reduce(0xEF, ^) == p[4] ? 0 : 7
+            for (k, b) in d.enumerated() where b != 0xFF { flash[at + w(4) * 1024 + k] &= b }
+            if corrupt { flash[at + 1] ^= 1; corrupt = false }
+        case 0x13: data = Array(Insecure.MD5.hash(data: flash[w(0)..<w(0) + w(4)]).map { String(format: "%02x", $0) }.joined().utf8)
+        default: break
+        }
+        var r: [UInt8] = [1, p[1], 0, 0, 0, 0, 0, 0]; r += data; r += [bad, 0, 0, 0]
+        for _ in 0..<(p[1] == 8 ? 8 : 1) { out.append(0xC0); for b in r { out += b == 0xC0 ? [0xDB, 0xDC] : b == 0xDB ? [0xDB, 0xDD] : [b] }; out.append(0xC0) }
+    }
+}
+private func build(_ parts: [(String, Int, [UInt8])], chip: String = "ESP32-C5", damage: Bool = false) async throws -> Firmware {
+    let list = parts.map { p in #"{"name":"\#(p.0)","offset":\#(p.1),"size":\#(p.2.count),"sha256":"\#(SHA256.hash(data: p.2).map { String(format: "%02x", $0) }.joined())"}"# }.joined(separator: ",")
+    let m = #"{"schema_version":1,"version":"9.9","variants":{"esp32c5":{"chip":"\#(chip)","parts":[\#(list)]}}}"#
+    return try await Firmware(manifest: Data(m.utf8)) { n in var d = parts.first { $0.0 == n }!.2; if damage { d[0] ^= 1 }; return Data(d) }
+}
+@Test func installsFirmware() async throws {
+    let a = (0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 7) }, b = (0..<3000).map { [0xC0, 0xDB, 0xFF, 1][$0 % 4] as UInt8 }
+    let f = try await build([("a.bin", 0x2000, a), ("b.bin", 0x10000, b)]), l = FakeLoader(); var seen: [Double] = []
+    try Flasher(link: l, pause: { _ in }).install(f) { seen.append($0) }
+    #expect(Array(l.flash[0x2000..<0x2000 + 5000]) == a && Array(l.flash[0x10000..<0x10000 + 3000]) == b)
+    #expect(seen.last == 1 && seen == seen.sorted()); #expect(l.resets == 2)   // into the loader and out again
+}
+@Test func refusesToInstallOnTheWrongBoard() async throws {
+    let f = try await build([("a.bin", 0x2000, [1, 2, 3])])
+    for change in [{ (l: FakeLoader) in l.chip = 9 }, { $0.flags = 1 }, { $0.flags = 4 }] {
+        let l = FakeLoader(); change(l)
+        #expect(throws: SoupError.self) { try Flasher(link: l, pause: { _ in }).install(f) { _ in } }
+        #expect(!l.wrote)
+    }
+    let l = FakeLoader(); l.corrupt = true
+    #expect(throws: SoupError.damaged("a.bin didn’t arrive intact. Try again.")) { try Flasher(link: l, pause: { _ in }).install(f) { _ in } }
+}
+@Test func refusesDamagedFirmware() async {
+    await #expect(throws: SoupError.self) { try await build([("a.bin", 0x2000, [1, 2, 3])], damage: true) }
+    await #expect(throws: SoupError.self) { try await build([("a.bin", 0x2000, [1, 2, 3])], chip: "ESP32-S3") }
+    await #expect(throws: SoupError.self) { try await build([("a.bin", 0x2000, [UInt8](repeating: 1, count: 9000)), ("b.bin", 0x3000, [1])]) }   // overlap
+    await #expect(throws: SoupError.self) { try await build([("../a.bin", 0x2000, [1])]) }
 }

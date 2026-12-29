@@ -24,9 +24,16 @@ Labels (`SoupKit/Labeler.swift`) use the last 4 s of spectra. A burst is 8 dB ov
 
 Decoded packets (`SoupKit/WiFiPackets.swift`) need the `WPKT` command of the Ladle firmware. Spectrum snapshots collect them; other modes switch it off because it halves their buffers. Only totals leave `PacketTally`, never addresses. They confirm a label only within 1 MHz of the tuned frequency.
 
-Not included: colour TV, other decoders, maps, direction finding, flashing, several boards, recording.
+Not included: colour TV, other decoders, maps, direction finding, recording.
+
+Two boards: each has its own `Engine` and radio thread; `Ports` stops them opening the same one. The second is let go when it isn't needed, so other programs can use it.
+
+Traffic (`SoupKit/Traffic.swift`): a packet belongs to a router if one of its addresses is a router's, or a device's last seen talking to one. Addresses never leave `Traffic`. The board can't decode the fastest packets, so shares are of decoded packets only. A stay of 120 ms on a channel hears nearly every router nearby.
+
+Installing (`SoupKit/Flasher.swift`): uses the loader in the chip's ROM, no helper program. Before writing it checks the files' SHA-256, the chip, and that the board isn't locked; after writing, the loader's MD5 of each part. About 12 s. Releases come from GitHub: `manifest.json` plus the files it lists.
 
 ## Structure
+- `Sources/Ladle/TwoBoards.swift`, `InstallView.swift`: the second board, the traffic strip and the installer.
 - `Sources/SoupKit`: serial port, protocol, FFT, video lines, Bluetooth parsing. No UI. `Radio` blocks and must stay on one thread.
 - `Sources/Ladle`: `Engine.swift` (settings, radio thread), `Theme.swift` (colours, bands, Wi-Fi channels), `Tuner.swift` (digits, dial), `ScopeView.swift` (trace, labels), `Waterfall.swift` (Metal), `OtherModes.swift` (TV, Bluetooth, no board), `LadleApp.swift` (window, toolbar).
 - `icon.swift`: draws the app icon. `make-app.sh` runs it when it changes.

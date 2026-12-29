@@ -2,19 +2,26 @@ import SwiftUI
 import SoupKit
 
 @main struct LadleApp: App {
-    @StateObject private var engine = Engine()
+    @StateObject private var first = Engine()
+    @StateObject private var second = Engine(slot: 1)
     @StateObject private var nets = Networks()
     @State private var typing = false
+    @State private var installing = false
+    @State private var controlsSecond = false
+    @AppStorage("useBoth") private var both = false
+    /// The board the controls and menus act on.
+    private var engine: Engine { both && controlsSecond && first.settings.mode == .spectrum ? second : first }
     init() { NSApplication.shared.setActivationPolicy(.regular) }
     private func tune(_ by: Int) { engine.settings.mode == .tv ? (engine.settings.tvMHz = Band.snap(engine.settings.tvMHz + by, from: engine.settings.tvMHz)) : (engine.settings.mhz = Band.snap(engine.settings.mhz + by, from: engine.settings.mhz)) }
     private var tunable: Bool { [.spectrum, .tv].contains(engine.settings.mode) }
     var body: some Scene {
-        Window("Ladle", id: "main") { ContentView(typing: $typing).environmentObject(engine).environmentObject(nets).frame(minWidth: 1080, minHeight: 600).preferredColorScheme(.dark).tint(Theme.muted) }
+        Window("Ladle", id: "main") { ContentView(first: first, second: second, typing: $typing, controlsSecond: $controlsSecond, installing: $installing).environmentObject(engine).environmentObject(nets).frame(minWidth: 1080, minHeight: 600).preferredColorScheme(.dark).tint(Theme.muted) }
             .defaultSize(width: 1280, height: 800)
             .windowToolbarStyle(.unified)
             .commands {
                 CommandGroup(after: .toolbar) { ForEach(Array(Mode.allCases.enumerated()), id: \.element) { i, m in
-                    Button(m.rawValue) { engine.settings.mode = m }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)"))) } }
+                    Button(m.rawValue) { first.settings.mode = m }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)"))) } }
+                CommandMenu("Board") { Button("Install Firmware…") { installing = true } }
                 CommandMenu("Tune") {
                     Group {
                         Button("Enter Frequency…") { typing = true }.keyboardShortcut("l")
@@ -30,41 +37,73 @@ import SoupKit
 }
 
 struct ContentView: View {
+    /// The board being controlled: `first`, unless the second one's half of Spectrum is selected.
     @EnvironmentObject var e: Engine
+    @ObservedObject var first: Engine
+    @ObservedObject var second: Engine
+    @AppStorage("useBoth") private var both = false
+    @AppStorage("myNetwork") private var mine = ""
+    @AppStorage("myChannel") private var myChannel = 0
+    @State private var boards = 0
+    private var split: Bool { both && first.settings.mode == .spectrum }
+    private var other: Engine? { split ? (e === first ? second : first) : nil }
+    /// Two boards share the work in Spectrum and Wi-Fi only.
+    private func share() {
+        let m = first.settings.mode
+        if [.spectrum, .wifi].contains(m), second.settings.mode != m { second.settings.mode = m }
+        if second.settings.running != first.settings.running { second.settings.running = first.settings.running }
+        second.enabled = both && [.spectrum, .wifi].contains(m)
+        first.helped = both && m == .wifi && second.connected && second.decodes
+        let p = mine.isEmpty ? nil : (name: mine, channel: myChannel); first.pick = p; second.pick = p
+    }
     @EnvironmentObject var nets: Networks
     @AppStorage("showNetworks") private var showNetworks = false
     @AppStorage("showLabels") private var showLabels = true
     @AppStorage(Palette.key) private var palette = Palette.tomato
     @Binding var typing: Bool
+    @Binding var controlsSecond: Bool
+    @Binding var installing: Bool
     var body: some View {
         VStack(spacing: 0) {
-            Tuner(typing: $typing)
+            Tuner(typing: $typing, other: other)
             Group {
-                if !e.connected { NoBoard() } else {
+                if split {
+                    HStack(spacing: 2) {
+                        Pane(e: first, selected: e === first) { typing = false; controlsSecond = false }
+                        Pane(e: second, selected: e === second) { typing = false; controlsSecond = true }
+                    }
+                } else if !e.connected { NoBoard { installing = true } } else {
                     switch e.settings.mode {
                     case .spectrum, .panorama: ScopeView()
                     case .tv: TVView()
                     case .bluetooth: DevicesView()
-                    case .wifi: ChannelsView()
+                    case .wifi: ChannelsView(decoder: both && second.connected && second.decodes ? second : first)
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            StatusBar()
+            StatusBar(other: both && [.spectrum, .wifi].contains(first.settings.mode) ? (e === first ? second : first) : nil)
         }
+        .onChange(of: [first.settings.mode.rawValue, "\(first.settings.running) \(both) \(second.connected) \(second.decodes) \(myChannel)", mine], initial: true) { share() }
+        .task { while !Task.isCancelled { boards = SerialPort.boards().count; try? await Task.sleep(for: .seconds(2)) } }
         .background(Theme.base)
         .task(id: "\(e.settings.mode == .wifi || (e.settings.mode == .spectrum && showNetworks))") {
             guard e.settings.mode == .wifi || (e.settings.mode == .spectrum && showNetworks) else { return }
             while !Task.isCancelled { nets.scanIfOld(); try? await Task.sleep(for: .seconds(5)) }
         }
         .onChange(of: palette, initial: true) { Theme.palette = palette }
+        .sheet(isPresented: $installing) { InstallView(first: first, second: second, boards: boards) }
         .toolbar(removing: .title)
         .toolbarBackground(Theme.base, for: .windowToolbar).toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                Picker("Mode", selection: $e.settings.mode) { ForEach(Mode.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).accessibilityIdentifier("mode")
+                Picker("Mode", selection: $first.settings.mode) { ForEach(Mode.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).accessibilityIdentifier("mode")
             }
             ToolbarItem(placement: .principal) { Spacer() }
             ToolbarItemGroup(placement: .primaryAction) {
+                if boards > 1 || both, [.spectrum, .wifi].contains(first.settings.mode) {
+                    Toggle(isOn: $both) { SwiftUI.Label("Both boards", systemImage: "rectangle.split.2x1") }.accessibilityIdentifier("both")
+                        .help(first.settings.mode == .wifi ? "Measure with one board and decode packets with the other" : "Show two boards side by side")
+                }
                 if e.settings.mode == .spectrum {
                     Toggle(isOn: $showLabels) { SwiftUI.Label("Labels", systemImage: "tag") }.help("Say what signals look like").accessibilityIdentifier("labels")
                     Toggle(isOn: $showNetworks) { SwiftUI.Label("Networks", systemImage: "wifi") }.help("Show the Wi-Fi networks this Mac can see").accessibilityIdentifier("networks")
@@ -73,7 +112,7 @@ struct ContentView: View {
                 if e.settings.mode == .tv { Picker("Standard", selection: $e.settings.standard) { Text("PAL or NTSC").tag(0); Text("PAL").tag(1); Text("NTSC").tag(2) }.pickerStyle(.menu) }
                 if e.settings.mode != .tv { PaletteButton() }
                 GainButton()
-                Button { e.settings.running.toggle() } label: { Label(e.settings.running ? "Pause" : "Start", systemImage: e.settings.running ? "pause.fill" : "play.fill") }
+                Button { first.settings.running.toggle() } label: { Label(e.settings.running ? "Pause" : "Start", systemImage: e.settings.running ? "pause.fill" : "play.fill") }
                     .help(e.settings.running ? "Pause (Space)" : "Start (Space)").keyboardShortcut(.space, modifiers: []).disabled(typing).accessibilityIdentifier("run")
             }
         }
@@ -142,18 +181,23 @@ struct GainButton: View {
 
 struct StatusBar: View {
     @EnvironmentObject var e: Engine
+    /// The other board, when both are in use.
+    var other: Engine?
+    private var damaged: Int { e.retries + (other?.retries ?? 0) }
+    private var trouble: String? { e.problem ?? other?.problem }
+    private var state: String { !e.settings.running ? "Paused" : other?.connected == true ? "2 boards connected" : "Connected" }
     var body: some View {
         HStack(spacing: 22) {
             if e.connected {
-                Label(e.problem ?? (e.settings.running ? "Connected" : "Paused"), systemImage: e.problem != nil ? "exclamationmark.triangle.fill" : e.settings.running ? "checkmark.circle.fill" : "pause.circle.fill")
-                    .foregroundStyle(e.problem != nil ? Theme.warning : Theme.text).lineLimit(1).accessibilityIdentifier("status")
+                Label(trouble ?? state, systemImage: trouble != nil ? "exclamationmark.triangle.fill" : e.settings.running ? "checkmark.circle.fill" : "pause.circle.fill")
+                    .foregroundStyle(trouble != nil ? Theme.warning : Theme.text).lineLimit(1).accessibilityIdentifier("status")
                 Text(e.firmware).lineLimit(1)
             } else { Text("Not connected").accessibilityIdentifier("status") }
             Spacer()
             if e.connected && e.settings.running {
-                Text(e.rateText).foregroundStyle(Theme.text).accessibilityIdentifier("rate")
+                Text([e.rateText, other?.connected == true ? other!.rateText : ""].filter { !$0.isEmpty }.joined(separator: " + ")).foregroundStyle(Theme.text).accessibilityIdentifier("rate")
                 if [.spectrum, .panorama].contains(e.settings.mode) { Text("Longest pause \(Int(e.worstGap * 1000)) ms").help("Longest time between updates in the last 10 seconds") }
-                Text("\(e.retries) damaged").foregroundStyle(e.retries > 0 ? Theme.warning : Theme.muted).help("Transfers that failed their checksum or went missing")
+                Text("\(damaged) damaged").foregroundStyle(damaged > 0 ? Theme.warning : Theme.muted).help("Transfers that failed their checksum or went missing")
             }
         }.monospacedDigit().font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted).padding(.horizontal, 20).frame(height: 32).background(Theme.base)
     }

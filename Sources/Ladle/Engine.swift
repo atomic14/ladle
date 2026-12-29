@@ -78,7 +78,7 @@ final class Scope: @unchecked Sendable {
 struct Device: Identifiable, Equatable { var id: String { advert.address }; var advert: Advert, rssi: Double, packets: Int, seen: Date, history: [Double] = [] }
 
 @MainActor final class Engine: ObservableObject {
-    @Published var settings: Settings { didSet { if settings != oldValue { box.set(settings); UserDefaults.standard.set(try? JSONEncoder().encode(settings), forKey: "settings") } } }
+    @Published var settings: Settings { didSet { if settings != oldValue { box.set(settings); UserDefaults.standard.set(try? JSONEncoder().encode(settings), forKey: slot == 0 ? "settings" : "settings2") } } }
     @Published var status = "Looking for a board…"
     @Published var connected = false
     @Published var firmware = ""
@@ -97,10 +97,32 @@ struct Device: Identifiable, Equatable { var id: String { advert.address }; var 
     @Published private(set) var labels: [SoupKit.Label] = []
     /// Wi-Fi packets decoded at the tuned frequency. Nil without the firmware for it, or when there were none.
     @Published var decoded: PacketTally.Summary?
+    /// Whether the firmware hands over Wi-Fi packets.
+    @Published var decodes = false
+    @Published var heard: [Traffic.Network] = []
+    @Published var share = Traffic.Share()
+    /// Progress of a firmware install, 0...1. Nil when there isn't one.
+    @Published var installing: Double?
+    @Published var installNote: String?
+    @Published var installFailed = false
+    func install(_ f: Firmware) { installing = 0; installNote = "Starting the loader…"; installFailed = false; box.job = f }
+    /// 0 is the board Ladle always uses, 1 the optional second one.
+    let slot: Int
+    /// Off means the board is let go, so other programs can use it.
+    var enabled: Bool { get { box.enabled } set { if box.enabled != newValue { box.enabled = newValue } } }
+    /// The network whose traffic is wanted, in Wi-Fi mode.
+    var pick: (name: String, channel: Int)? { get { box.pick } set { box.pick = newValue } }
+    /// Another board is decoding packets, so this one only measures.
+    var helped: Bool { get { box.helped } set { box.helped = newValue } }
     private var labelled: [String: (SoupKit.Label, Double)] = [:], labelRange = (0.0, 0.0)
     func label(_ found: [SoupKit.Label], lo: Double, width: Double) {
         let t = ProcessInfo.processInfo.systemUptime
         if labelRange != (lo, width) { labelled = labelRange.1 == width ? labelled.filter { !$0.value.0.aliased } : [:]; labelRange = (lo, width) }
+        // A new Wi-Fi label replaces older ones for channels that overlap it.
+        for case .wifi(let n) in found.map(\.kind) {
+            guard let f = found.first(where: { $0.kind == .wifi(n) })?.realMHz else { continue }
+            labelled = labelled.filter { if case .wifi(let m) = $0.value.0.kind { m == n || abs($0.value.0.realMHz - f) >= 15 } else { true } }
+        }
         for l in found { labelled[l.id] = (l, t) }
         labelled = labelled.filter { $0.value.1 > t - 6 }
         let list = labelled.values.map(\.0).sorted { ($0.lo, $0.id) < ($1.lo, $1.id) }
@@ -116,13 +138,23 @@ struct Device: Identifiable, Equatable { var id: String { advert.address }; var 
         init(_ s: Settings) { self.s = s }
         func set(_ n: Settings) { lock.withLock { s = n; v += 1 } }
         var now: (Settings, Int) { lock.withLock { (s, v) } }
+        private var on = true, wanted: (name: String, channel: Int)?, help = false
+        var enabled: Bool { get { lock.withLock { on } } set { lock.withLock { on = newValue; v += 1 } } }
+        var pick: (name: String, channel: Int)? { get { lock.withLock { wanted } } set { lock.withLock { wanted = newValue } } }
+        var helped: Bool { get { lock.withLock { help } } set { lock.withLock { help = newValue } } }
+        private var work: Firmware?
+        var job: Firmware? { get { lock.withLock { work } } set { lock.withLock { work = newValue; v += 1 } } }
         var quitting: Bool { get { lock.withLock { q } } set { lock.withLock { q = newValue; v += 1 } } }
     }
 
-    init() {
-        var s = UserDefaults.standard.data(forKey: "settings").flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
+    init(slot: Int = 0) {
+        self.slot = slot
+        func saved(_ k: String) -> Settings? { UserDefaults.standard.data(forKey: k).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } }
+        var s = saved(slot == 0 ? "settings" : "settings2") ?? Settings()
+        // The second board starts on the band the first one isn't on.
+        if slot == 1, saved("settings2") == nil { s.mhz = (saved("settings")?.mhz ?? 2437) < 3000 ? 5220 : 2437 }
         s.running = true; s.mhz = Band.snap(s.mhz); s.tvMHz = Band.snap(s.tvMHz)
-        settings = s; box = Box(s); worker = Worker(box: box, scope: scope); worker.engine = self
+        settings = s; box = Box(s); box.enabled = slot == 0; worker = Worker(box: box, scope: scope, slot: slot); worker.engine = self
         worker.start()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [box, worker] _ in
             box.quitting = true; _ = worker.done.wait(timeout: .now() + 2)
@@ -136,21 +168,32 @@ final class Worker: Thread {
     let done = DispatchSemaphore(value: 0)
     private let box: Engine.Box, scope: Scope
     private var frames = 0, since = 0.0, last = 0.0, gaps: [(Double, Double)] = [], baseRetries = 0
-    init(box: Engine.Box, scope: Scope) { self.box = box; self.scope = scope; super.init(); name = "radio"; qualityOfService = .userInitiated }
+    private let slot: Int
+    private var path: String?
+    init(box: Engine.Box, scope: Scope, slot: Int) { self.box = box; self.scope = scope; self.slot = slot; super.init(); name = "radio \(slot)"; qualityOfService = .userInitiated }
 
     private func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
     private func ui(_ f: @escaping @MainActor (Engine) -> Void) { DispatchQueue.main.async { [weak engine] in if let engine { MainActor.assumeIsolated { f(engine) } } } }
 
     override func main() {
         var radio: Radio?
+        func letGo() { radio?.close(); radio = nil; Ports.free(path); path = nil }
         while !box.quitting {
+            if let f = box.job {
+                let old = path; letGo(); ui { $0.connected = false; $0.decodes = false; $0.problem = nil; $0.status = "Installing firmware…" }
+                install(f, on: old); box.job = nil
+            }
+            guard box.enabled else {
+                if radio != nil { letGo(); ui { $0.connected = false; $0.decodes = false; $0.problem = nil; $0.status = "Looking for a board…" } }
+                Thread.sleep(forTimeInterval: 0.1); continue
+            }
             guard let r = radio else {
                 do {
-                    guard let path = SerialPort.boards().first else { ui { $0.status = "Plug in an ESP32-C5 board"; $0.connected = false }; Thread.sleep(forTimeInterval: 0.5); continue }
-                    let n = try Radio(link: try SerialPort(path: path)); radio = n; baseRetries = 0
+                    guard let (p, port) = try Ports.open() else { let t = slot == 0 ? "Plug in an ESP32-C5 board" : "Plug in a second board"; ui { $0.status = t; $0.connected = false; $0.problem = nil }; Thread.sleep(forTimeInterval: 0.5); continue }
+                    path = p; let n = try Radio(link: port); radio = n; baseRetries = 0; let can = n.decodesWiFi
                     let fw = n.firmware.isEmpty ? n.identity : "Firmware " + n.firmware.split(separator: " ")[0], lim = n.limits
-                    ui { $0.status = "Connected"; $0.connected = true; $0.firmware = fw; $0.limits = lim; $0.problem = nil }
-                } catch { let m = error.localizedDescription; ui { $0.status = "Can’t use the board yet"; $0.connected = false; $0.problem = m }; Thread.sleep(forTimeInterval: 1) }
+                    ui { $0.status = "Connected"; $0.connected = true; $0.firmware = fw; $0.limits = lim; $0.problem = nil; $0.decodes = can }
+                } catch { letGo(); let m = error.localizedDescription; ui { $0.status = "Can’t use the board yet"; $0.connected = false; $0.problem = m }; Thread.sleep(forTimeInterval: 1) }
                 continue
             }
             let (s, v) = box.now
@@ -162,18 +205,31 @@ final class Worker: Thread {
                 case .panorama: scope.begin("panorama"); try panorama(r, s, v)
                 case .tv: try tv(r, s, v)
                 case .bluetooth: try bluetooth(r, s, v)
-                case .wifi: try wifi(r, s, v)
+                case .wifi: slot == 0 ? try wifi(r, s, v) : try listen(r, v)
                 }
                 ui { $0.problem = nil }
             } catch SoupError.disconnected {
-                r.close(); radio = nil; ui { $0.connected = false; $0.status = "Board unplugged" }
+                letGo(); ui { $0.connected = false; $0.decodes = false; $0.status = "Board unplugged" }
             } catch {
                 let m = error.localizedDescription; ui { $0.problem = m }
                 Thread.sleep(forTimeInterval: 0.5)
-                do { try r.sync() } catch { r.close(); radio = nil }
+                do { try r.sync() } catch { letGo() }
             }
         }
-        radio?.close(); done.signal()
+        letGo(); done.signal()
+    }
+
+    private func install(_ f: Firmware, on old: String?) {
+        do {
+            guard let (p, port) = try Ports.open(prefer: old) else { throw SoupError.device("No free board. Close other programs that use it.") }
+            defer { port.close(); Ports.free(p) }
+            var shown = -1
+            try Flasher(link: port).install(f) { k in
+                let c = Int(k * 100); if c != shown { shown = c; ui { $0.installing = k; $0.installNote = "Installing…" } }
+            }
+            Thread.sleep(forTimeInterval: 2.5)   // the board starts up
+            ui { $0.installing = nil; $0.installNote = "Installed \(f.version)" }
+        } catch { let m = error.localizedDescription; ui { $0.installing = nil; $0.installNote = m; $0.installFailed = true } }
     }
 
     // MARK: meters
@@ -206,7 +262,7 @@ final class Worker: Thread {
         while true {
             if !same(v) {   // small changes such as tuning do not restart the run
                 let (n, nv) = box.now
-                guard n.mode == .spectrum, !n.gapFree, n.running, !box.quitting else { return }
+                guard n.mode == .spectrum, !n.gapFree, n.running, box.enabled, box.job == nil, !box.quitting else { return }
                 s = n; v = nv
             }
             show(fft.db(try r.capture(s.tuning, samples: 4096, rate: s.rate)), s)
@@ -267,6 +323,8 @@ final class Worker: Thread {
     private func wifi(_ r: Radio, _ s: Settings, _ v: Int) throws {
         var survey = ChannelSurvey(), shown = now(); let gain = Gain.manual(s.autoGain ? 60 : s.gain), began = now()
         ui { $0.channels = []; $0.surveySeconds = 0 }
+        startTraffic(); var passes = 0; if r.decodesWiFi { try r.collectPackets(true) }
+        defer { if r.decodesWiFi { try? r.collectPackets(false) } }
         while same(v) {
             for (a, b) in ChannelSurvey.sweeps {
                 try r.sweep(from: a, to: b, step: 20, gain: gain) { mhz, db in
@@ -277,9 +335,34 @@ final class Worker: Thread {
                 }
                 if !same(v) { return }
             }
+            passes += 1
+            // One board takes turns, once there are enough listens to show the channels.
+            if r.decodesWiFi, !box.helped, passes > ChannelSurvey.enough { try stay(r) }
             beat("passes/s", retries: r.retries - baseRetries)
             if now() - shown > 0.5 { shown = now(); let list = survey.readings(time: shown), t = Int(min(ChannelSurvey.window, shown - began)); ui { $0.channels = list; $0.surveySeconds = t } }
         }
+    }
+    // Packets, in Wi-Fi mode.
+    private var traffic = Traffic(), stays = 0, scanned = 0, reported = 0.0
+    private func startTraffic() { traffic = Traffic(); stays = 0; scanned = 0; ui { $0.heard = []; $0.share = .init() } }
+    /// Listens on one channel for a moment: mostly the chosen network's, otherwise each in turn. 120 ms is enough to hear almost every router nearby.
+    private func stay(_ r: Radio) throws {
+        let all = ChannelSurvey.low + ChannelSurvey.high, pick = box.pick; stays += 1
+        let (channel, mhz): (Int, Int), long: Bool
+        if let pick, stays % 4 != 0, let c = all.first(where: { $0.0 == pick.channel }) { (channel, mhz) = c; long = true } else { (channel, mhz) = all[scanned % all.count]; scanned += 1; long = false }
+        try r.apply(Tuning(mhz: mhz)); _ = try r.packets()   // what came in before tuning belongs elsewhere
+        let end = now() + (long ? 0.25 : 0.12)
+        while now() < end { Thread.sleep(forTimeInterval: 0.02); traffic.add(try r.packets(), channel: channel, time: now()) }
+        guard now() - reported > 0.5 else { return }
+        reported = now(); let list = traffic.networks, share = pick.map { traffic.share(name: $0.name, channel: $0.channel) } ?? .init()
+        ui { if $0.heard != list { $0.heard = list }; if $0.share != share { $0.share = share } }
+    }
+    /// The second board's part in Wi-Fi mode.
+    private func listen(_ r: Radio, _ v: Int) throws {
+        startTraffic()
+        guard r.decodesWiFi else { while same(v) { Thread.sleep(forTimeInterval: 0.05) }; return }
+        try r.collectPackets(true); defer { try? r.collectPackets(false) }
+        while same(v) { try stay(r); beat("channels/s", retries: r.retries - baseRetries) }
     }
     private func bluetooth(_ r: Radio, _ s: Settings, _ v: Int) throws {
         var found: [String: Device] = [:], k = 0, bad = 0, shown = now(); let gain = s.autoGain ? 60 : s.gain
