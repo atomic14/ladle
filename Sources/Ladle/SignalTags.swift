@@ -10,7 +10,7 @@ struct SignalTags: View {
     @State private var moving = false
     private static let lanes = 3, lane: CGFloat = 23
     static let height = CGFloat(lanes) * lane + 4
-    private struct Placed: Identifiable { var label: SoupKit.Label, tag: CGRect, a: CGFloat, b: CGFloat; var id: String { label.id } }
+    private struct Placed: Identifiable { var label: SoupKit.Label, title: String, decoded: PacketTally.Summary?, tag: CGRect, a: CGFloat, b: CGFloat; var id: String { label.id } }
 
     var body: some View {
         GeometryReader { g in
@@ -22,11 +22,11 @@ struct SignalTags: View {
                         UnevenRoundedRectangle(cornerRadii: .init(bottomLeading: 1.5, bottomTrailing: 1.5)).fill(Theme.text.opacity(p.label.sure ? 0.7 : 0.35))
                             .frame(width: max(3, p.b - p.a), height: 2).offset(x: p.a, y: p.tag.maxY).allowsHitTesting(false)
                         Button { open = p.id } label: {
-                            Text(p.label.title).font(.system(size: 11, weight: .medium)).foregroundStyle(p.label.sure ? Theme.base : Theme.text).fixedSize()
+                            Text(p.title).font(.system(size: 11, weight: .medium)).foregroundStyle(p.label.sure ? Theme.base : Theme.text).fixedSize()
                                 .frame(width: p.tag.width, height: p.tag.height).background(p.label.sure ? Theme.text : Theme.line, in: .rect(cornerRadius: 4)).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).pointerStyle(.link).accessibilityLabel(p.label.title).accessibilityIdentifier("tag")
-                        .popover(isPresented: Binding(get: { open == p.id }, set: { if !$0, open == p.id { open = nil } }), arrowEdge: .bottom) { Reason(label: p.label, networks: p.label.networks(nets.list)) }
+                        .buttonStyle(.plain).pointerStyle(.link).accessibilityLabel(p.label.title + (p.decoded == nil ? "" : ", confirmed")).accessibilityIdentifier("tag")
+                        .popover(isPresented: Binding(get: { open == p.id }, set: { if !$0, open == p.id { open = nil } }), arrowEdge: .bottom) { Reason(label: p.label, networks: p.label.networks(nets.list), decoded: p.decoded) }
                         .offset(x: p.tag.minX, y: p.tag.minY)
                     }
                     if e.settings.rate < Int(Labeler.widthForWiFi) * 1_000_000 {
@@ -44,22 +44,30 @@ struct SignalTags: View {
         for l in e.labels.sorted(by: { ($0.order, $0.lo) < ($1.order, $1.lo) }) {
             let a = max(0, CGFloat((l.lo - v.lo) / v.width) * w), b = min(w, CGFloat((l.hi - v.lo) / v.width) * w)
             guard b > a else { continue }
-            let size = (l.title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 14
+            // Packets only count for a channel the board is tuned to the middle of.
+            let decoded = e.decoded.flatMap { d in if case .wifi = l.kind, !l.aliased, abs(l.realMHz - Double(d.mhz)) <= 1 { d } else { nil } }
+            let title = l.title + (decoded == nil ? "" : " ✓")
+            let size = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 14
             let x = max(4, min(w - size - 4, (a + b - size) / 2)), used = (min(a, x) - 4, max(b, x + size) + 4)
             guard let r = rows.firstIndex(where: { $0.allSatisfy { used.1 < $0.0 || used.0 > $0.1 } }) else { continue }
             rows[r].append(used)
-            out.append(Placed(label: l, tag: CGRect(x: x, y: top + CGFloat(r) * Self.lane, width: size, height: 17), a: a, b: b))
+            out.append(Placed(label: l, title: title, decoded: decoded, tag: CGRect(x: x, y: top + CGFloat(r) * Self.lane, width: size, height: 17), a: a, b: b))
         }
         return out
     }
 }
 
 private struct Reason: View {
-    let label: SoupKit.Label, networks: Int
+    let label: SoupKit.Label, networks: Int, decoded: PacketTally.Summary?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(label.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text)
             Text(label.reason + (networks > 0 ? " This Mac sees \(networks) network\(networks == 1 ? "" : "s") on it." : "")).font(.system(size: 13)).foregroundStyle(Theme.text)
+            if let d = decoded {
+                Text("Confirmed: the board decoded \(d.packets) Wi-Fi packet\(d.packets == 1 ? "" : "s") here in the last \(Int(PacketTally.window)) seconds" + (d.senders > 0 ? ", from \(d.senders) address\(d.senders == 1 ? "" : "es")" : "") + ". \(d.beacons) \(d.beacons == 1 ? "was a beacon" : "were beacons"), which routers send to announce themselves. The strongest was \(d.strongest) dBm.".replacingOccurrences(of: "-", with: "−"))
+                    .font(.system(size: 13)).foregroundStyle(Theme.text).accessibilityIdentifier("decoded")
+                Text("One router can use several addresses. Ladle counts packets without reading what’s in them.").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            }
             if label.aliased { Text(label.aliasNote).font(.system(size: 13)).foregroundStyle(Theme.text) }
             if label.seen < 1 { Text("Seen in \(max(1, Int((label.seen * 100).rounded())))% of recent looks").font(.system(size: 12)).foregroundStyle(Theme.muted) }
         }.fixedSize(horizontal: false, vertical: true).frame(width: 290, alignment: .leading).padding(14).presentationBackground(Theme.raised)

@@ -130,6 +130,25 @@ public final class Radio {
         throw SoupError.timeout
     }
 
+    // MARK: Wi-Fi packets
+    public var decodesWiFi: Bool { caps.contains("WPKT") }
+    /// Collecting takes memory that the continuous modes want, so switch it off before those.
+    public func collectPackets(_ on: Bool) throws { try need("WPKT"); try ok(on ? "WPKT ON" : "WPKT OFF") }
+    /// Packets since the last call. A damaged reply is counted in `retries` and dropped.
+    public func packets() throws -> [WiFiPacket] {
+        do {
+            let h = try ask("WPKT?").split(separator: " ")
+            if h.first == "ERR" { throw SoupError.device(h.joined(separator: " ")) }
+            guard h.count == 5, h[0] == "WPKT", let n = Int(h[1]), let size = Int(h[2]), (0...4096).contains(size), let sum = UInt32(h[3], radix: 16) else { throw SoupError.damaged("Invalid packet header") }
+            let d = try take(size)
+            guard crc(d) == sum, let p = WiFiPacket.parse(d, count: n) else { throw SoupError.damaged("Checksum error") }
+            return p
+        } catch let e as SoupError {
+            switch e { case .timeout, .damaged: retries += 1; try sync(); return []
+            default: throw e }
+        }
+    }
+
     // MARK: sweep
     /// Device-side panorama. Bins are dB (arbitrary reference), -rate/2...+rate/2 around each step.
     public func sweep(from: Int, to: Int, step: Int, rate: Int = 80_000_000, nfft: Int = 128, navg: Int = 8, gain: Gain, onStep: (Int, [Float]) -> Bool) throws {

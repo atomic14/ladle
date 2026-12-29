@@ -14,12 +14,17 @@ final class FakeBoard: Link {
             switch f[0] {
             case "SYNC": say(String(l))
             case "INFO": say("C5SDR 6 burst 16380")
-            case "CAPS": say("CAPS RXLIMITS FWOPT CSPEC DEMODFM GFSKPKT SWEEP")
+            case "CAPS": say("CAPS RXLIMITS FWOPT CSPEC DEMODFM GFSKPKT SWEEP WPKT")
             case "LIMITS?": say(#"LIMITS {"gain":[0,70,1],"bandwidth":[11,48,1,40],"rates":[80000000],"bits":[8,10],"extra":[[1,2]]}"#)
             case "FWOPT?": say("FWOPT 0.7.1 espsoup")
             case "CAP16":
                 let n = Int(f[1])!; var p = (0..<2 * n).map { UInt8(truncatingIfNeeded: $0 % 3 == 0 ? 255 : $0) }
                 say("DATA \(n) \(String(crc(p[...]), radix: 16)) 53"); if corrupt > 0 { corrupt -= 1; p.removeLast(5) }; out += p
+            case "WPKT?":
+                func record(_ type: UInt8, _ rssi: Int8, _ state: UInt8, _ h: [UInt8]) -> [UInt8] { [UInt8(20 + h.count), type, UInt8(bitPattern: rssi), 0, 0, 0, 1, state] + [UInt8](repeating: 0xFF, count: 12) + h }
+                let from: (UInt8, UInt8) -> [UInt8] = { [$0, 0] + [UInt8](repeating: 0, count: 8) + [1, 2, 3, 4, 5, $1] + [UInt8](repeating: 0, count: 8) }
+                var p = record(0, -40, 0, from(0x80, 1)) + record(2, -60, 0, from(0x08, 2)) + record(1, -30, 0, [0xD4, 0] + [UInt8](repeating: 9, count: 8)) + record(0, -10, 1, from(0x80, 3))
+                say("WPKT 4 \(p.count) \(String(crc(p[...]), radix: 16)) 0"); if corrupt > 0 { corrupt -= 1; p[5] ^= 1 }; out += p
             case "CSPEC":
                 say("OK CSPEC 4000000 64 8 1 8192 2")
                 for s in [0, 1, 3] { let p = [UInt8](repeating: UInt8(s), count: 128); say("SPL \(s) 100 2 64 1 0 \(String(s == 1 ? 1 : crc(p[...]), radix: 16))"); out += p }
@@ -132,6 +137,7 @@ private func labels(centre: Double, rate: Double = 80, looks: Int = 200, steady:
     #expect(labels(centre: 2442, looks: 300) { i in i % 2 == 0 ? [(2403 + Double(i * 37 % 77), 1)] : [] }.map(\.kind) == [.hopping])
     #expect(labels(centre: 2442) { i in i % 20 == 0 ? [(2426, 1.5)] : [] }.map(\.kind) == [.advertising(2426)])
     #expect(labels(centre: 2300) { i in i % 5 == 0 ? [(2310, 1.5)] : [] }.map(\.kind) == [.narrow(2310)])   // nothing known lives there
+    #expect(labels(centre: 5770) { i in i % 5 == 0 ? [(5770, 1.5)] : [] }.isEmpty)   // the receiver's own offset
     // 20 MHz wide: 2402 aliases to 2422 and must not hide behind 2426, or the other way round.
     let both = labels(centre: 2426, rate: 20) { i in i % 3 == 0 ? [(2402, 1.5)] : i % 3 == 1 ? [(2426, 1.5)] : [] }
     #expect(both.map(\.kind) == [.advertising(2402), .advertising(2426)]); #expect(both.map(\.aliased) == [true, false])
@@ -140,4 +146,16 @@ private func labels(centre: Double, rate: Double = 80, looks: Int = 200, steady:
     let r = labels(centre: 2412, steady: [2400, 2419.3]) { _ in [] }
     #expect(r.map(\.kind) == [.board(2400), .steady(2419)])
     #expect(labels(centre: 2426, rate: 20) { _ in [(2423, 1)] }.isEmpty)   // never stops, but too wide for a line
+}
+
+// MARK: Wi-Fi packets
+@Test func countsPacketsWithoutDamagedOnes() throws {
+    let b = FakeBoard(), r = try Radio(link: b); try r.collectPackets(true)
+    b.corrupt = 1; #expect(try r.packets().isEmpty); #expect(r.retries == 1)
+    let p = try r.packets(); #expect(p.count == 4); #expect(p[2].sender == nil)
+    var t = PacketTally(); t.add(p, mhz: 2437, time: 0); t.add(p, mhz: 2437, time: 5)
+    #expect(t.summary == .init(mhz: 2437, packets: 6, beacons: 2, senders: 2, strongest: -30))   // the damaged beacon is left out
+    t.add([], mhz: 2437, time: 12); #expect(t.summary?.packets == 3)
+    t.add([], mhz: 2462, time: 12); #expect(t.summary == nil)
+    #expect(WiFiPacket.parse([30, 0, 0][...], count: 1) == nil)
 }

@@ -94,7 +94,8 @@ public struct Labeler: Sendable {
         let hi = lo + width; var out: [Label] = [], left: [(shown: Int, real: Int, count: Int)] = []
         for (s, c) in spots {
             let f = Double(s), real = [f, f + width, f - width].first { $0 >= 2401 && $0 <= 2481 }
-            if let real { left.append((s, Int(real), c)) } else if c >= 8 { out.append(Label(kind: .narrow(s), aliased: false, lo: f - 1, hi: f + 1, realMHz: f, seen: Double(c) / total)) }
+            if let real { left.append((s, Int(real), c)) } else if c >= 8, abs(f - (lo + hi) / 2) > 1 {   // the middle is the receiver's own offset
+                out.append(Label(kind: .narrow(s), aliased: false, lo: f - 1, hi: f + 1, realMHz: f, seen: Double(c) / total)) }
         }
         // Bursts per MHz of ordinary hopping. The busiest spots may be advertising, so they don't count.
         let slots = max(1, Int(min(width, 80))), rest = left.map(\.count).sorted(by: >).dropFirst(min(10, slots / 3))

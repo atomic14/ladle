@@ -15,6 +15,12 @@ do {
         before = r.retries - before
         print(pad("Snapshots \(n) x \(bits) bit"), String(format: "%.1f/s, %d retries, worst gap %.0f ms, peak %.0f dBFS", Double(c) / (t() - t0), before, gap * 1000, peak))
     }
+    if r.decodesWiFi {
+        try r.collectPackets(true); var tally = PacketTally(), c = 0; let t0 = t(), before = r.retries
+        while t() - t0 < secs { _ = try r.capture(Tuning(mhz: 2437), samples: 4096, rate: 80_000_000); c += 1; tally.add(try r.packets(), mhz: 2437, time: t()) }
+        try r.collectPackets(false)
+        print(pad("Snapshots + Wi-Fi packets"), String(format: "%.1f/s, %d retries,", Double(c) / secs, r.retries - before), tally.summary.map { "\($0.packets) packets, \($0.beacons) beacons, \($0.senders) addresses" } ?? "no packets")
+    }
     for (rate, nfft, navg, stride) in [(4_000_000, 256, 8, 2), (20_000_000, 256, 4, 4)] {
         let t0 = t(); var last = t0, gap = 0.0, lines = 0
         let st = try r.spectrogram(Tuning(mhz: 2437), rate: rate, nfft: nfft, navg: navg, stride: stride, tick: { _ in t() - t0 < secs }) { lines += $0.lines.count; gap = max(gap, t() - last); last = t() }

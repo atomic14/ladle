@@ -95,6 +95,8 @@ struct Device: Identifiable, Equatable { var id: String { advert.address }; var 
     @Published var surveySeconds = 0
     /// What the signals in Spectrum look like. Each stays a few seconds after it was last seen, so tags don't flicker.
     @Published private(set) var labels: [SoupKit.Label] = []
+    /// Wi-Fi packets decoded at the tuned frequency. Nil without the firmware for it, or when there were none.
+    @Published var decoded: PacketTally.Summary?
     private var labelled: [String: (SoupKit.Label, Double)] = [:], labelRange = (0.0, 0.0)
     func label(_ found: [SoupKit.Label], lo: Double, width: Double) {
         let t = ProcessInfo.processInfo.systemUptime
@@ -198,6 +200,9 @@ final class Worker: Thread {
     // MARK: modes
     private func snapshots(_ r: Radio, _ start: Int) throws {
         let fft = Spectrum(size: Scope.columns); var v = start, s = box.now.0
+        var tally = PacketTally(), polled = 0.0, told = 0.0, tuned = 0
+        if r.decodesWiFi { try r.collectPackets(true) }
+        defer { if r.decodesWiFi { try? r.collectPackets(false) }; ui { $0.decoded = nil } }
         while true {
             if !same(v) {   // small changes such as tuning do not restart the run
                 let (n, nv) = box.now
@@ -205,6 +210,12 @@ final class Worker: Thread {
                 s = n; v = nv
             }
             show(fft.db(try r.capture(s.tuning, samples: 4096, rate: s.rate)), s)
+            if r.decodesWiFi, now() - polled > 0.03 {
+                polled = now(); let p = try r.packets()
+                // The first batch after tuning may still hold packets from the old frequency.
+                tally.add(tuned == s.mhz ? p : [], mhz: s.mhz, time: polled); tuned = s.mhz
+                if polled - told > 0.5 { told = polled; let sum = tally.summary; ui { if $0.decoded != sum { $0.decoded = sum } } }
+            }
             beat("frames/s", retries: r.retries - baseRetries)
         }
     }

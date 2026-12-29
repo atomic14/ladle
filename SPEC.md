@@ -22,6 +22,8 @@ Labels (`SoupKit/Labeler.swift`) use the last 4 s of spectra. A burst is 8 dB ov
 - Steady lines sit at multiples of 40 and 48 MHz (2240, 2400, 2480, 2560, 2592, 5184, 5200, 5520, 5616 and more), so they are taken to be the board's clocks. Not checked with the antenna removed.
 - At 5 GHz the filter passes about 30 MHz. Signals wider than the view raise everything at once and get no label.
 
+Decoded packets (`SoupKit/WiFiPackets.swift`) need the `WPKT` command of the Ladle firmware. Spectrum snapshots collect them; other modes switch it off because it halves their buffers. Only totals leave `PacketTally`, never addresses. They confirm a label only within 1 MHz of the tuned frequency.
+
 Not included: colour TV, other decoders, maps, direction finding, flashing, several boards, recording.
 
 ## Structure
@@ -42,5 +44,5 @@ Protocol reference: `docs/espsoup-c5.md`, `docs/rx-controls.md` and `README.md` 
 
 ## Rules
 - Write from the firmware docs. Do not copy code or artwork from the ESPsoup web app: it has no licence yet.
-- Speak to the ESPsoup author before publishing or using that name.
+- Ladle is not affiliated with ESPsoup. Do not use that name for it.
 - Bluetooth addresses belong to real people nearby. Network names belong to neighbours too. Hide them in screenshots and video: the switch in Bluetooth mode is on by default.
