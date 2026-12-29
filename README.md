@@ -12,3 +12,5 @@ Wi-Fi: how busy every 2.4 and 5 GHz channel is, with the networks this Mac can s
 The tag button in Spectrum labels signals by their shape and place. Click a tag for the reason. It is a judgement, not a decode. With the Ladle firmware, ✓ means the board also decoded Wi-Fi packets there: tune to the middle of a channel to get it.
 The palette button changes the signal colours.
 Keys: Cmd-1 to Cmd-5 change mode, Space pauses. See SPEC.md for the design.
+
+Licence: MIT, see [LICENSE](LICENSE). The firmware is separate and GPL-3.0.
