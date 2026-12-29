@@ -2,6 +2,11 @@
 # Build build/Ladle.app
 set -euo pipefail
 cd "$(dirname "$0")"
+# SwiftUI needs all of Xcode. The smaller Command Line Tools fail with confusing errors.
+if [[ "${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null)}" != *.app/* ]]; then
+  if [ -d /Applications/Xcode.app ]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  else echo "Building Ladle needs Xcode, free from the App Store. Install it, open it once, then run this again." >&2; exit 1; fi
+fi
 swift build -c release --product Ladle
 bin=$(swift build -c release --product Ladle --show-bin-path)/Ladle
 app=build/Ladle.app/Contents; mkdir -p "$app/MacOS" "$app/Resources"
